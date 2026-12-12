@@ -8,6 +8,7 @@ function getGuestId() {
 }
 
 export async function api(path, body) {
+  const geminiKey = (localStorage.getItem("gemini_api_key") || "").trim();
   let r;
   try {
     r = await fetch("/api" + path, {
@@ -15,6 +16,7 @@ export async function api(path, body) {
       headers: {
         "Content-Type": "application/json",
         "X-Guest-Id": getGuestId(),
+        ...(geminiKey ? { "X-Gemini-Key": geminiKey } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
     });

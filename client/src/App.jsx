@@ -3,6 +3,23 @@ import { api } from "./api.js";
 
 const LETTERS = "ABCD";
 const LOCAL_ATTEMPTS_KEY = "msbte_quiz_attempts_v1";
+const SEEN_QS_KEY = "msbte_seen_qs_v1";
+
+function loadSeenQuestions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SEEN_QS_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberQuestions(qs) {
+  try {
+    const merged = [...loadSeenQuestions(), ...qs.map((q) => q.q)];
+    localStorage.setItem(SEEN_QS_KEY, JSON.stringify(merged.slice(-40)));
+  } catch {}
+}
 
 function formatTime(sec) {
   const s = Math.max(0, sec);
@@ -93,6 +110,10 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [installPrompt, setInstallPrompt] = useState(null);
+  const [aiStatus, setAiStatus] = useState({ serverAiEnabled: false, provider: null });
+  const [userAiKey, setUserAiKey] = useState(localStorage.getItem("gemini_api_key") || "");
+  const [aiModal, setAiModal] = useState(false);
+  const [aiKeyInput, setAiKeyInput] = useState(localStorage.getItem("gemini_api_key") || "");
 
   useEffect(() => {
     const handler = (e) => {
@@ -110,6 +131,9 @@ export default function App() {
     api("/subjects")
       .then(setSubjects)
       .catch((e) => setLoadErr(e.message || "Could not load subjects"));
+    api("/ai-status")
+      .then(setAiStatus)
+      .catch(() => {});
     api("/stats")
       .then((d) => {
         const srv = d?.unitStats ? d : { unitStats: Array.isArray(d) ? d : [], recentAttempts: [] };
@@ -184,7 +208,9 @@ export default function App() {
         units: active.units,
         count: active.count,
         level: active.level,
+        avoid: loadSeenQuestions(),
       });
+      rememberQuestions(qs);
       setQuiz({
         qs,
         i: 0,
@@ -307,6 +333,7 @@ export default function App() {
 
   // ---- HOME ----
   if (view === "home") {
+    const aiActive = aiStatus.serverAiEnabled || Boolean(userAiKey.trim());
     return (
       <main>
         <div className="topbar">
@@ -317,7 +344,61 @@ export default function App() {
               <small>Online Exam Practice & Study Portal</small>
             </div>
           </div>
+          <button
+            className={`chip ${aiActive ? "on" : ""}`}
+            onClick={() => {
+              setAiKeyInput(userAiKey);
+              setAiModal(true);
+            }}
+          >
+            {aiActive ? "✨ Unlimited AI On" : "✨ Enable Unlimited AI"}
+          </button>
         </div>
+
+        {aiModal && (
+          <div className="modal-backdrop">
+            <div className="modal-card">
+              <h1 style={{ marginTop: 0, fontSize: 20 }}>Unlimited AI Questions</h1>
+              <p className="sub" style={{ marginTop: 4 }}>
+                {aiStatus.serverAiEnabled
+                  ? `Server AI (${aiStatus.provider}) is active! Every test generates brand-new questions.`
+                  : "Get a free Gemini API key from Google AI Studio (aistudio.google.com/apikey) to unlock brand-new unlimited MCQs every time."}
+              </p>
+              {!aiStatus.serverAiEnabled && (
+                <>
+                  <input
+                    className="search-box"
+                    type="password"
+                    placeholder="Paste your free Gemini API key (AIza...)"
+                    value={aiKeyInput}
+                    onChange={(e) => setAiKeyInput(e.target.value)}
+                  />
+                  <small>Saved locally in your browser only. Clear & save to go back to the 50-question built-in bank.</small>
+                </>
+              )}
+              <div className="row" style={{ marginTop: 14 }}>
+                <button style={{ flex: 1 }} onClick={() => setAiModal(false)}>
+                  Close
+                </button>
+                {!aiStatus.serverAiEnabled && (
+                  <button
+                    className="on"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      const clean = aiKeyInput.trim();
+                      if (clean) localStorage.setItem("gemini_api_key", clean);
+                      else localStorage.removeItem("gemini_api_key");
+                      setUserAiKey(clean);
+                      setAiModal(false);
+                    }}
+                  >
+                    Save Key
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {installPrompt && (
           <div className="install-banner">
@@ -332,6 +413,8 @@ export default function App() {
         )}
 
         <h2>Available Subjects (K-Scheme)</h2>
+        {err && <p className="msg">{err}</p>}
+        {busy && <div className="card"><small>{aiActive ? "✨ Generating brand-new AI questions…" : "Loading questions…"}</small></div>}
         {loadErr && (
           <div className="card">
             <p className="msg" style={{ marginTop: 0 }}>{loadErr}</p>
@@ -346,7 +429,7 @@ export default function App() {
                 <div>
                   <span className="pill" style={{ marginBottom: 6 }}>Course {s.code}</span>
                   <div style={{ fontWeight: 700, fontSize: 16 }}>{s.name}</div>
-                  <div className="tag">{s.units.length} Units • 50 Exam MCQs Ready</div>
+                  <div className="tag">{s.units.length} Units • {aiActive ? "Unlimited AI Questions" : "50 Exam MCQs Ready"}</div>
                 </div>
                 {sa && <span className="pill ok">{sa.pct}% avg</span>}
               </div>
@@ -359,6 +442,7 @@ export default function App() {
                 <button
                   className="on"
                   style={{ flex: 1 }}
+                  disabled={busy}
                   onClick={() => {
                     const nextCfg = {
                       subject: s,
@@ -677,7 +761,7 @@ export default function App() {
               <span className="tag">
                 Unit {q.unit + 1}: {cfg.subject.units[q.unit]?.name}
               </span>
-              {q.level && <span className="pill">{q.level}</span>}
+              <span className="pill">{q.id?.startsWith("ai_") ? "✨ AI" : q.level || "Bank"}</span>
             </div>
             <p className="q">{q.q}</p>
             {q.o.map((o, j) => {
@@ -781,7 +865,7 @@ export default function App() {
               {cfg.subject.code} — {cfg.subject.name}
             </b>
             <small>
-              Total Questions: {quiz.qs.length} • Max Marks: {quiz.qs.length}
+              Total Questions: {quiz.qs.length} • Max Marks: {quiz.qs.length} • {quiz.qs[0]?.id?.startsWith("ai_") ? "✨ AI Generated" : "Built-in Bank"}
             </small>
           </div>
           <div className="row" style={{ alignItems: "center" }}>

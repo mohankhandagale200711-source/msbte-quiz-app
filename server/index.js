@@ -9,6 +9,7 @@ import rateLimit from "express-rate-limit";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
 import { QUESTION_BANK } from "./data/questionBank.js";
 import { UNIT_NOTES } from "./data/unitNotes.js";
 import {
@@ -27,6 +28,7 @@ app.use(cors({ origin: process.env.CLIENT_ORIGIN || true }));
 app.use(express.json({ limit: "100kb" }));
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-msbte-quiz-secret-change-in-prod";
+const serverGeminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
 const hasClaudeKey = Boolean(
   process.env.ANTHROPIC_API_KEY &&
   !process.env.ANTHROPIC_API_KEY.startsWith("sk-ant-...") &&
@@ -99,6 +101,13 @@ app.get("/api/notes/:code", auth, wrap(async (req, res) => {
   res.json(UNIT_NOTES[req.params.code] || []);
 }));
 
+app.get("/api/ai-status", (_req, res) => {
+  res.json({
+    serverAiEnabled: Boolean(serverGeminiKey || claude),
+    provider: serverGeminiKey ? "gemini" : claude ? "claude" : null,
+  });
+});
+
 // ---- quiz generation ----
 const genLimit = rateLimit({ windowMs: 60_000, max: 20, keyGenerator: (r) => r.uid });
 
@@ -124,13 +133,102 @@ function formatQuestion(q, idPrefix = "q") {
   };
 }
 
-async function generateWithClaude(subj, chosen, count, level) {
+const QUIZ_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    questions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          unit: { type: "integer" },
+          q: { type: "string" },
+          o: { type: "array", items: { type: "string" } },
+          a: { type: "integer", minimum: 0, maximum: 3 },
+          e: { type: "string" },
+        },
+        required: ["unit", "q", "o", "a", "e"],
+      },
+    },
+  },
+  required: ["questions"],
+};
+
+function buildQuizPrompt(subj, chosen, count, level, avoid = []) {
+  const avoidBlock = avoid.length
+    ? `\nDo NOT repeat or paraphrase any of these recent questions:\n${avoid
+        .slice(-30)
+        .map((q) => `- ${String(q).slice(0, 140)}`)
+        .join("\n")}`
+    : "";
+  return `You are an MSBTE diploma K-Scheme exam setter. Subject: ${subj.name} (course ${subj.code}).
+Write exactly ${count} BRAND-NEW multiple-choice questions spread evenly across these unit indices:
+${chosen.map((i) => `${i}. ${subj.units[i].name}: ${subj.units[i].topics}`).join("\n")}
+Difficulty: ${level}. Match the MSBTE online MCQ exam style (recall, understanding, application).
+Each question must have a clear stem, exactly 4 distinct options, 1 unambiguously correct answer (index 0..3), and a crisp 1-2 sentence explanation.${avoidBlock}`;
+}
+
+function formatAIQuestions(arr, chosen, count, level) {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((x) => x?.q && Array.isArray(x.o) && x.o.length === 4 && +x.a >= 0 && +x.a < 4)
+    .slice(0, count)
+    .map((x) =>
+      formatQuestion(
+        {
+          unit: chosen.includes(+x.unit) ? +x.unit : chosen[0],
+          level,
+          q: String(x.q).trim(),
+          o: x.o.map((opt) => String(opt).trim()),
+          a: +x.a,
+          e: String(x.e || "").trim(),
+        },
+        "ai"
+      )
+    );
+}
+
+async function generateGeminiBatch(ai, subj, chosen, count, level, avoid) {
+  const interaction = await ai.interactions.create({
+    model: process.env.GEMINI_MODEL || "gemini-4-hydrogen",
+    input: `${buildQuizPrompt(subj, chosen, count, level, avoid)}\nReturn JSON matching the schema with "questions" array.`,
+    store: false,
+    response_format: {
+      type: "text",
+      mime_type: "application/json",
+      schema: QUIZ_RESPONSE_SCHEMA,
+    },
+  });
+  const parsed = JSON.parse((interaction.output_text || "").trim());
+  const list = Array.isArray(parsed) ? parsed : parsed?.questions;
+  return formatAIQuestions(list, chosen, count, level);
+}
+
+async function generateWithGemini(apiKey, subj, chosen, count, level, avoid = []) {
+  if (!apiKey) return null;
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    if (count <= 25) {
+      const batch = await generateGeminiBatch(ai, subj, chosen, count, level, avoid);
+      return batch.length ? batch : null;
+    }
+    const half = Math.ceil(count / 2);
+    const [b1, b2] = await Promise.all([
+      generateGeminiBatch(ai, subj, chosen, half, level, avoid),
+      generateGeminiBatch(ai, subj, chosen, count - half, level, avoid),
+    ]);
+    const combined = [...b1, ...b2];
+    return combined.length ? combined.slice(0, count) : null;
+  } catch (err) {
+    console.warn("Gemini generation failed, falling back:", err.message);
+    return null;
+  }
+}
+
+async function generateWithClaude(subj, chosen, count, level, avoid = []) {
   if (!claude) return null;
   try {
-    const prompt = `You are an MSBTE diploma exam setter. Subject: ${subj.name} (course ${subj.code}).
-Write exactly ${count} NEW multiple-choice questions spread across these units:
-${chosen.map((i) => `${i}. ${subj.units[i].name}: ${subj.units[i].topics}`).join("\n")}
-Difficulty: ${level}. Match the MSBTE online MCQ exam style (recall, understanding, application). Exactly 4 options, one correct, factually accurate, unambiguous.
+    const prompt = `${buildQuizPrompt(subj, chosen, count, level, avoid)}
 Return ONLY a JSON array, no markdown: [{"unit":<unit index integer>,"q":"...","o":["..","..","..",".."],"a":<0-3>,"e":"1-2 sentence explanation"}]`;
 
     const msg = await claude.messages.create({
@@ -145,40 +243,31 @@ Return ONLY a JSON array, no markdown: [{"unit":<unit index integer>,"q":"...","
       .join("")
       .replace(/```json|```/g, "")
       .trim();
-    const arr = JSON.parse(text);
-    const valid = arr.filter(
-      (x) => x?.q && Array.isArray(x.o) && x.o.length === 4 && x.a >= 0 && x.a < 4
-    );
-    if (!valid.length) return null;
-    return valid.slice(0, count).map((x) =>
-      formatQuestion({
-        unit: chosen.includes(+x.unit) ? +x.unit : chosen[0],
-        level,
-        q: x.q,
-        o: x.o,
-        a: +x.a,
-        e: x.e || "",
-      }, "ai")
-    );
+    const valid = formatAIQuestions(JSON.parse(text), chosen, count, level);
+    return valid.length ? valid : null;
   } catch (err) {
     console.warn("Claude generation failed, falling back to built-in bank:", err.message);
     return null;
   }
 }
 
-function pickFromBank(subjCode, chosen, count, level) {
+function pickFromBank(subjCode, chosen, count, level, avoid = []) {
   const pool = (QUESTION_BANK[subjCode] || []).filter((q) => chosen.includes(q.unit));
   if (!pool.length) return [];
 
+  const avoidSet = new Set(avoid.map((s) => String(s).toLowerCase().trim()));
   const exactLevel = level === "Mixed" ? pool : pool.filter((q) => q.level === level);
   const otherLevel = level === "Mixed" ? [] : pool.filter((q) => q.level !== level);
 
-  const selected = [...shuffle(exactLevel), ...shuffle(otherLevel)].slice(0, count);
-  return selected.map((q) => formatQuestion(q, "bank"));
+  const prioritized = [...shuffle(exactLevel), ...shuffle(otherLevel)];
+  const unseen = prioritized.filter((q) => !avoidSet.has(q.q.toLowerCase().trim()));
+  const seen = prioritized.filter((q) => avoidSet.has(q.q.toLowerCase().trim()));
+
+  return [...unseen, ...seen].slice(0, count).map((q) => formatQuestion(q, "bank"));
 }
 
 app.post("/api/quiz/generate", auth, genLimit, wrap(async (req, res) => {
-  const { subjectId, units = [], count = 10, level = "Mixed" } = req.body;
+  const { subjectId, units = [], count = 10, level = "Mixed", avoid = [] } = req.body;
   const subj = getSubjectById(subjectId);
   if (!subj || !units.length) {
     return res.status(400).json({ error: "Pick a subject and at least one unit" });
@@ -189,10 +278,24 @@ app.post("/api/quiz/generate", auth, genLimit, wrap(async (req, res) => {
     return res.status(400).json({ error: "Select at least one valid unit" });
   }
 
-  let questions = await generateWithClaude(subj, chosen, n, level);
+  const userGeminiKey = (req.get("X-Gemini-Key") || "").trim();
+  const activeGeminiKey = serverGeminiKey || userGeminiKey;
+
+  let questions = await generateWithGemini(activeGeminiKey, subj, chosen, n, level, avoid);
   if (!questions) {
-    questions = pickFromBank(subj.code, chosen, n, level);
+    questions = await generateWithClaude(subj, chosen, n, level, avoid);
   }
+  if (!questions) {
+    questions = pickFromBank(subj.code, chosen, n, level, avoid);
+  } else if (questions.length < n) {
+    const existing = new Set(questions.map((q) => q.q.toLowerCase().trim()));
+    const filler = pickFromBank(subj.code, chosen, n - questions.length, level, [
+      ...avoid,
+      ...existing,
+    ]);
+    questions = [...questions, ...filler].slice(0, n);
+  }
+
   if (!questions.length) {
     return res.status(404).json({ error: "No questions available for the selected units yet" });
   }
