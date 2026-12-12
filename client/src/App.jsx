@@ -6,8 +6,12 @@ const LOCAL_ATTEMPTS_KEY = "msbte_quiz_attempts_v1";
 
 function formatTime(sec) {
   const s = Math.max(0, sec);
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
@@ -58,31 +62,33 @@ function computeLocalStats() {
 }
 
 export default function App() {
-  const [authed, setAuthed] = useState(!!localStorage.getItem("token"));
-  const [userName, setUserName] = useState(localStorage.getItem("userName") || "Student");
   const [view, setView] = useState("home");
   const [subjects, setSubjects] = useState([]);
+  const [loadErr, setLoadErr] = useState("");
   const [stats, setStats] = useState({ unitStats: [], recentAttempts: [] });
   const [cfg, setCfg] = useState({
     subject: null,
     units: [],
-    count: 10,
+    count: 20,
     level: "Mixed",
-    mode: "practice", // "practice" | "exam"
+    mode: "exam", // "exam" (CBT Mock Test) | "practice"
   });
   const [quiz, setQuiz] = useState({
     qs: [],
     i: 0,
     picked: null,
     answers: {},
+    visited: { 0: true },
     flagged: {},
     log: [],
     startedAt: 0,
     timeLeft: 0,
     showPalette: false,
+    confirmSubmit: false,
   });
   const [lastDuration, setLastDuration] = useState(0);
-  const [showReview, setShowReview] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState("all"); // "all" | "wrong" | "correct"
+  const [showReview, setShowReview] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [installPrompt, setInstallPrompt] = useState(null);
@@ -97,9 +103,12 @@ export default function App() {
   }, []);
 
   const load = () => {
+    setLoadErr("");
     const local = computeLocalStats();
     if (local.recentAttempts.length) setStats(local);
-    api("/subjects").then(setSubjects).catch(() => {});
+    api("/subjects")
+      .then(setSubjects)
+      .catch((e) => setLoadErr(e.message || "Could not load subjects"));
     api("/stats")
       .then((d) => {
         const srv = d?.unitStats ? d : { unitStats: Array.isArray(d) ? d : [], recentAttempts: [] };
@@ -113,10 +122,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (authed) load();
-  }, [authed]);
+    load();
+  }, []);
 
-  // Countdown timer for Timed Exam Mode
+  // Countdown timer for CBT Mock Test Mode
   useEffect(() => {
     if (view !== "quiz" || cfg.mode !== "exam") return;
     const id = setInterval(() => {
@@ -131,23 +140,12 @@ export default function App() {
     return () => clearInterval(id);
   }, [view, cfg.mode]);
 
-  // Auto-submit when timer hits 0 in Exam Mode
+  // Auto-submit on timeout
   useEffect(() => {
     if (view === "quiz" && cfg.mode === "exam" && quiz.qs.length > 0 && quiz.timeLeft === 0) {
       finishExam();
     }
   }, [quiz.timeLeft, view, cfg.mode]);
-
-  if (!authed) {
-    return (
-      <Auth
-        onDone={(name) => {
-          setUserName(name || "Student");
-          setAuthed(true);
-        }}
-      />
-    );
-  }
 
   const acc = (s, u) => {
     const r = stats.unitStats.find((x) => x.subject === s && x.unit === u);
@@ -175,56 +173,37 @@ export default function App() {
     });
   };
 
-  async function generate() {
+  async function generate(overrideCfg) {
+    const active = overrideCfg || cfg;
     setBusy(true);
     setErr("");
     try {
       const qs = await api("/quiz/generate", {
-        subjectId: cfg.subject._id,
-        units: cfg.units,
-        count: cfg.count,
-        level: cfg.level,
+        subjectId: active.subject._id,
+        units: active.units,
+        count: active.count,
+        level: active.level,
       });
       setQuiz({
         qs,
         i: 0,
         picked: null,
         answers: {},
+        visited: { 0: true },
         flagged: {},
         log: [],
         startedAt: Date.now(),
-        timeLeft: qs.length * 60, // 1 min per question in Exam Mode
+        timeLeft: qs.length >= 50 ? 3600 : qs.length * 60,
         showPalette: false,
+        confirmSubmit: false,
       });
-      setShowReview(false);
+      setReviewFilter("all");
+      setShowReview(true);
       setView("quiz");
     } catch (e) {
       setErr(e.message);
     }
     setBusy(false);
-  }
-
-  function answerPractice(j) {
-    const q = quiz.qs[quiz.i];
-    setQuiz({
-      ...quiz,
-      picked: j,
-      log: [...quiz.log, { question: q.id, unit: q.unit, picked: j, correct: j === q.a }],
-    });
-  }
-
-  function selectExamOption(j) {
-    setQuiz((prev) => ({
-      ...prev,
-      answers: { ...prev.answers, [prev.i]: j },
-    }));
-  }
-
-  function toggleFlag() {
-    setQuiz((prev) => ({
-      ...prev,
-      flagged: { ...prev.flagged, [prev.i]: !prev.flagged[prev.i] },
-    }));
   }
 
   async function recordAttempt(mode, answers, durationSec) {
@@ -249,6 +228,16 @@ export default function App() {
     setView("result");
   }
 
+  // Practice mode handlers
+  function answerPractice(j) {
+    const q = quiz.qs[quiz.i];
+    setQuiz({
+      ...quiz,
+      picked: j,
+      log: [...quiz.log, { question: q.id, unit: q.unit, picked: j, correct: j === q.a }],
+    });
+  }
+
   async function nextPractice() {
     if (quiz.i + 1 < quiz.qs.length) {
       return setQuiz({ ...quiz, i: quiz.i + 1, picked: null });
@@ -258,13 +247,52 @@ export default function App() {
     await recordAttempt("practice", quiz.log, dur);
   }
 
+  // CBT Exam mode handlers
+  function goToQuestion(idx) {
+    setQuiz((prev) => ({
+      ...prev,
+      i: idx,
+      visited: { ...prev.visited, [idx]: true },
+    }));
+  }
+
+  function selectExamOption(j) {
+    setQuiz((prev) => ({
+      ...prev,
+      answers: { ...prev.answers, [prev.i]: j },
+    }));
+  }
+
+  function clearResponse() {
+    setQuiz((prev) => {
+      const nextAns = { ...prev.answers };
+      delete nextAns[prev.i];
+      return { ...prev, answers: nextAns };
+    });
+  }
+
+  function saveAndNext() {
+    const nextIdx = quiz.i + 1 < quiz.qs.length ? quiz.i + 1 : 0;
+    goToQuestion(nextIdx);
+  }
+
+  function markForReviewAndNext() {
+    const nextIdx = quiz.i + 1 < quiz.qs.length ? quiz.i + 1 : 0;
+    setQuiz((prev) => ({
+      ...prev,
+      flagged: { ...prev.flagged, [prev.i]: true },
+      i: nextIdx,
+      visited: { ...prev.visited, [nextIdx]: true },
+    }));
+  }
+
   async function finishExam() {
     const dur = Math.max(1, Math.round((Date.now() - quiz.startedAt) / 1000));
     const finalLog = quiz.qs.map((q, idx) => {
       const picked = quiz.answers[idx] ?? -1;
       return { question: q.id, unit: q.unit, picked, correct: picked === q.a };
     });
-    setQuiz((prev) => ({ ...prev, log: finalLog }));
+    setQuiz((prev) => ({ ...prev, log: finalLog, confirmSubmit: false }));
     setLastDuration(dur);
     await recordAttempt("exam", finalLog, dur);
   }
@@ -282,22 +310,12 @@ export default function App() {
       <main>
         <div className="topbar">
           <div className="brand">
-            <div className="logo">Q</div>
+            <div className="logo">CBT</div>
             <div>
-              <h1 style={{ margin: 0, fontSize: 20 }}>Syllabus Quiz</h1>
-              <small>Hi {userName} • MSBTE Study App</small>
+              <h1 style={{ margin: 0, fontSize: 20 }}>MSBTE CBT Mock Test</h1>
+              <small>Online Exam Practice & Study Portal</small>
             </div>
           </div>
-          <button
-            className="link"
-            onClick={() => {
-              localStorage.removeItem("token");
-              localStorage.removeItem("userName");
-              setAuthed(false);
-            }}
-          >
-            Log out
-          </button>
         </div>
 
         {installPrompt && (
@@ -312,37 +330,61 @@ export default function App() {
           </div>
         )}
 
-        <h2>Your Subjects</h2>
+        <h2>Available Subjects (K-Scheme)</h2>
+        {loadErr && (
+          <div className="card">
+            <p className="msg" style={{ marginTop: 0 }}>{loadErr}</p>
+            <button className="go small" onClick={load}>Retry</button>
+          </div>
+        )}
         {subjects.map((s) => {
           const sa = subjectAcc(s._id);
           return (
             <div className="card" key={s._id}>
               <div className="between">
                 <div>
-                  <b>{s.name}</b>
-                  <div className="tag">
-                    Course {s.code} • {s.units.length} Units
-                  </div>
+                  <span className="pill" style={{ marginBottom: 6 }}>Course {s.code}</span>
+                  <div style={{ fontWeight: 700, fontSize: 16 }}>{s.name}</div>
+                  <div className="tag">{s.units.length} Units • 50 Exam MCQs Ready</div>
                 </div>
-                {sa && <span className="pill">{sa.pct}% avg</span>}
+                {sa && <span className="pill ok">{sa.pct}% avg</span>}
               </div>
               {sa && (
                 <div className="bar" style={{ marginTop: 10, marginBottom: 4 }}>
                   <i style={{ width: sa.pct + "%" }} />
                 </div>
               )}
-              <button className="go small" onClick={() => pick(s)}>
-                Start Study / Exam
-              </button>
+              <div className="row" style={{ marginTop: 12 }}>
+                <button
+                  className="on"
+                  style={{ flex: 1 }}
+                  onClick={() => {
+                    const nextCfg = {
+                      subject: s,
+                      units: s.units.map((_, i) => i),
+                      count: 50,
+                      level: "Mixed",
+                      mode: "exam",
+                    };
+                    setCfg(nextCfg);
+                    generate(nextCfg);
+                  }}
+                >
+                  Full Mock Test (50 Qs)
+                </button>
+                <button style={{ flex: 1 }} onClick={() => pick(s)}>
+                  Custom / Practice
+                </button>
+              </div>
             </div>
           );
         })}
 
         {stats.recentAttempts.length > 0 && (
           <>
-            <h2>Recent Activity</h2>
+            <h2>Recent Mock & Practice History</h2>
             <div className="card">
-              {stats.recentAttempts.slice(0, 5).map((a) => {
+              {stats.recentAttempts.slice(0, 6).map((a) => {
                 const subj = subjects.find((s) => s._id === a.subject);
                 const pct = a.total ? Math.round((100 * a.score) / a.total) : 0;
                 return (
@@ -350,11 +392,11 @@ export default function App() {
                     <div>
                       <b>{subj?.name || "Quiz"}</b>
                       <small>
-                        {a.mode === "exam" ? "Timed Exam" : "Practice"}
+                        {a.mode === "exam" ? "CBT Mock Test" : "Instant Practice"}
                         {a.durationSec ? ` • ${formatTime(a.durationSec)}` : ""}
                       </small>
                     </div>
-                    <span className={`pill ${pct >= 70 ? "" : pct >= 40 ? "warn" : "bad"}`}>
+                    <span className={`pill ${pct >= 70 ? "ok" : pct >= 40 ? "warn" : "bad"}`}>
                       {a.score}/{a.total} ({pct}%)
                     </span>
                   </div>
@@ -377,29 +419,29 @@ export default function App() {
         </button>
         <h1>{cfg.subject.name}</h1>
         <p className="sub" style={{ marginTop: 0 }}>
-          Course {cfg.subject.code}
+          Course Code: {cfg.subject.code}
         </p>
 
-        <h2>Study Mode</h2>
+        <h2>Test Mode</h2>
         <div className="mode-grid">
+          <button
+            className={`mode-card ${cfg.mode === "exam" ? "on" : ""}`}
+            onClick={() => setCfg({ ...cfg, mode: "exam" })}
+          >
+            <b>CBT Mock Test</b>
+            <small>MSBTE exam layout, countdown timer, Save & Next, Question Palette.</small>
+          </button>
           <button
             className={`mode-card ${cfg.mode === "practice" ? "on" : ""}`}
             onClick={() => setCfg({ ...cfg, mode: "practice" })}
           >
             <b>Instant Practice</b>
-            <small>See right answer & explanation immediately after each question.</small>
-          </button>
-          <button
-            className={`mode-card ${cfg.mode === "exam" ? "on" : ""}`}
-            onClick={() => setCfg({ ...cfg, mode: "exam" })}
-          >
-            <b>Timed Exam</b>
-            <small>Countdown timer, question palette & final score review.</small>
+            <small>Immediate right/wrong feedback & explanation after each question.</small>
           </button>
         </div>
 
         <div className="between" style={{ marginTop: 18 }}>
-          <h2 style={{ margin: 0 }}>Units</h2>
+          <h2 style={{ margin: 0 }}>Select Units</h2>
           <button
             className="link"
             onClick={() =>
@@ -434,15 +476,15 @@ export default function App() {
           })}
         </div>
 
-        <h2>Questions</h2>
+        <h2>Number of Questions</h2>
         <div className="row">
-          {[5, 10, 15, 20].map((n) => (
+          {[10, 20, 30, 50].map((n) => (
             <button
               key={n}
               className={cfg.count === n ? "on" : ""}
               onClick={() => setCfg({ ...cfg, count: n })}
             >
-              {n} Qs
+              {n === 50 ? "50 Qs (Full Mock)" : `${n} Qs`}
             </button>
           ))}
         </div>
@@ -461,18 +503,18 @@ export default function App() {
         </div>
 
         {err && <p className="msg">{err}</p>}
-        <button className="go" disabled={busy || !cfg.units.length} onClick={generate}>
+        <button className="go" disabled={busy || !cfg.units.length} onClick={() => generate()}>
           {busy
-            ? "Preparing questions…"
+            ? "Loading Questions…"
             : cfg.mode === "exam"
-            ? `Start Timed Exam (${cfg.count} min)`
-            : "Start Practice Quiz"}
+            ? `Start CBT Mock Test (${cfg.count >= 50 ? "60" : cfg.count} min)`
+            : "Start Practice Session"}
         </button>
       </main>
     );
   }
 
-  // ---- QUIZ (PRACTICE & EXAM) ----
+  // ---- QUIZ (PRACTICE & CBT EXAM) ----
   if (view === "quiz") {
     const q = quiz.qs[quiz.i];
 
@@ -487,7 +529,7 @@ export default function App() {
             <span>
               Question {quiz.i + 1} of {quiz.qs.length}
             </span>
-            <span className="pill">
+            <span className="pill ok">
               Score {quiz.log.filter((l) => l.correct).length}
             </span>
           </div>
@@ -500,7 +542,7 @@ export default function App() {
               <span className="tag">
                 Unit {q.unit + 1}: {cfg.subject.units[q.unit]?.name}
               </span>
-              {q.level && <span className="tag">{q.level}</span>}
+              {q.level && <span className="pill">{q.level}</span>}
             </div>
             <p className="q">{q.q}</p>
             {q.o.map((o, j) => {
@@ -526,123 +568,209 @@ export default function App() {
 
           {done && (
             <button className="go" onClick={nextPractice}>
-              {quiz.i + 1 < quiz.qs.length ? "Next Question →" : "See Result"}
+              {quiz.i + 1 < quiz.qs.length ? "Next Question →" : "View Result"}
             </button>
           )}
         </main>
       );
     }
 
-    // TIMED EXAM MODE
+    // AUTHENTIC MSBTE CBT MOCK TEST INTERFACE
     const picked = quiz.answers[quiz.i];
     const answeredCount = Object.keys(quiz.answers).length;
-    return (
-      <main>
-        <div className="meta">
-          <span>
-            Q {quiz.i + 1}/{quiz.qs.length} ({answeredCount} answered)
-          </span>
-          <span className={`timer ${quiz.timeLeft <= 60 ? "low" : ""}`}>
-            ⏱ {formatTime(quiz.timeLeft)}
-          </span>
-        </div>
-        <div className="bar">
-          <i style={{ width: `${(100 * answeredCount) / quiz.qs.length}%` }} />
+    const markedCount = Object.values(quiz.flagged).filter(Boolean).length;
+    const visitedCount = Object.keys(quiz.visited).length;
+    const notVisitedCount = Math.max(0, quiz.qs.length - visitedCount);
+    const notAnsweredCount = quiz.qs.reduce(
+      (accCnt, _, idx) => (quiz.visited[idx] && quiz.answers[idx] === undefined ? accCnt + 1 : accCnt),
+      0
+    );
+
+    const palettePanel = (
+      <div className="card" style={{ marginTop: 0 }}>
+        <div className="between">
+          <b>Question Palette</b>
+          <small>
+            {answeredCount}/{quiz.qs.length} Answered
+          </small>
         </div>
 
-        <div className="card">
-          <div className="between">
-            <span className="tag">
-              Unit {q.unit + 1}: {cfg.subject.units[q.unit]?.name}
+        <div className="legend">
+          <div className="legend-item">
+            <span className="dot ans" /> Answered ({answeredCount})
+          </div>
+          <div className="legend-item">
+            <span className="dot skip" /> Not Answered ({notAnsweredCount})
+          </div>
+          <div className="legend-item">
+            <span className="dot flag" /> Marked ({markedCount})
+          </div>
+          <div className="legend-item">
+            <span className="dot nv" /> Not Visited ({notVisitedCount})
+          </div>
+        </div>
+
+        <div className="palette">
+          {quiz.qs.map((_, idx) => {
+            const isAns = quiz.answers[idx] !== undefined;
+            const isFlag = quiz.flagged[idx];
+            const isVis = quiz.visited[idx];
+            const isCur = quiz.i === idx;
+            let stateCls = "";
+            if (isFlag) stateCls = "flag";
+            else if (isAns) stateCls = "ans";
+            else if (isVis) stateCls = "skip";
+            return (
+              <button
+                key={idx}
+                className={`pbtn ${stateCls} ${isCur ? "cur" : ""}`}
+                onClick={() => goToQuestion(idx)}
+              >
+                {idx + 1}
+              </button>
+            );
+          })}
+        </div>
+
+        <button className="go btn-ok" onClick={() => setQuiz({ ...quiz, confirmSubmit: true })}>
+          Submit Test
+        </button>
+      </div>
+    );
+
+    return (
+      <main className="cbt-shell">
+        <div className="cbt-header">
+          <div>
+            <b>
+              {cfg.subject.code} — {cfg.subject.name}
+            </b>
+            <small>
+              Total Questions: {quiz.qs.length} • Max Marks: {quiz.qs.length}
+            </small>
+          </div>
+          <div className="row" style={{ alignItems: "center" }}>
+            <span className={`timer ${quiz.timeLeft <= 120 ? "low" : ""}`}>
+              ⏱ {formatTime(quiz.timeLeft)}
             </span>
-            <button className="chip" onClick={toggleFlag}>
-              {quiz.flagged[quiz.i] ? "★ Marked" : "☆ Mark"}
+            <button
+              className="chip mobile-only"
+              onClick={() => setQuiz({ ...quiz, showPalette: !quiz.showPalette })}
+            >
+              {quiz.showPalette ? "Hide Palette" : `Palette (${answeredCount}/${quiz.qs.length})`}
             </button>
           </div>
-          <p className="q">{q.q}</p>
-          {q.o.map((o, j) => (
-            <button
-              key={j}
-              onClick={() => selectExamOption(j)}
-              className={`opt ${picked === j ? "picked" : ""}`}
-            >
-              <span className="badge">{LETTERS[j]}</span>
-              <span>{o}</span>
-            </button>
-          ))}
         </div>
 
-        <div className="row" style={{ marginTop: 10 }}>
-          <button
-            style={{ flex: 1 }}
-            disabled={quiz.i === 0}
-            onClick={() => setQuiz({ ...quiz, i: quiz.i - 1 })}
-          >
-            ← Prev
-          </button>
-          <button
-            onClick={() => setQuiz({ ...quiz, showPalette: !quiz.showPalette })}
-          >
-            Grid ({answeredCount}/{quiz.qs.length})
-          </button>
-          {quiz.i + 1 < quiz.qs.length ? (
-            <button
-              className="on"
-              style={{ flex: 1 }}
-              onClick={() => setQuiz({ ...quiz, i: quiz.i + 1 })}
-            >
-              Next →
-            </button>
-          ) : (
-            <button className="on" style={{ flex: 1 }} onClick={finishExam}>
-              Submit
-            </button>
-          )}
-        </div>
+        {quiz.showPalette && <div className="mobile-only">{palettePanel}</div>}
 
-        {quiz.showPalette && (
-          <div className="card">
+        <div className="cbt-grid">
+          <div className="card" style={{ marginTop: 0 }}>
             <div className="between">
-              <b>Question Palette</b>
-              <small>Tap to jump</small>
+              <b>
+                Question No. {quiz.i + 1} of {quiz.qs.length}
+              </b>
+              <span className="pill">
+                Unit {q.unit + 1} • +1 Mark
+              </span>
             </div>
-            <div className="palette">
-              {quiz.qs.map((_, idx) => {
-                const isAns = quiz.answers[idx] !== undefined;
-                const isFlag = quiz.flagged[idx];
-                const isCur = quiz.i === idx;
-                return (
-                  <button
-                    key={idx}
-                    className={`pbtn ${isCur ? "cur" : ""} ${isFlag ? "flag" : isAns ? "ans" : ""}`}
-                    onClick={() => setQuiz({ ...quiz, i: idx })}
-                  >
-                    {idx + 1}
-                  </button>
-                );
-              })}
+            <div className="tag" style={{ marginTop: 4 }}>
+              {cfg.subject.units[q.unit]?.name}
             </div>
-            <button className="go" onClick={finishExam}>
-              Submit Exam Now
-            </button>
+
+            <p className="q">{q.q}</p>
+
+            {q.o.map((o, j) => (
+              <button
+                key={j}
+                onClick={() => selectExamOption(j)}
+                className={`opt ${picked === j ? "picked" : ""}`}
+              >
+                <span className="badge">{LETTERS[j]}</span>
+                <span>{o}</span>
+              </button>
+            ))}
+
+            <div className="row" style={{ marginTop: 14 }}>
+              <button disabled={quiz.i === 0} onClick={() => goToQuestion(quiz.i - 1)}>
+                ← Prev
+              </button>
+              <button disabled={picked === undefined} onClick={clearResponse}>
+                Clear Response
+              </button>
+              <button className="btn-warn" onClick={markForReviewAndNext}>
+                Mark for Review & Next
+              </button>
+              <button className="on" style={{ marginLeft: "auto" }} onClick={saveAndNext}>
+                {quiz.i + 1 < quiz.qs.length ? "Save & Next →" : "Save & Go to Q1"}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "none" }} className="desktop-palette" />
+          <div className="cbt-sidebar">{palettePanel}</div>
+        </div>
+
+        {quiz.confirmSubmit && (
+          <div className="modal-backdrop">
+            <div className="modal-card">
+              <h1 style={{ marginTop: 0, fontSize: 20 }}>Submit Mock Test?</h1>
+              <p className="sub">Review your attempt summary before final submission:</p>
+              <div className="card" style={{ margin: "12px 0" }}>
+                <div className="between"><span>Total Questions</span><b>{quiz.qs.length}</b></div>
+                <div className="between"><span>Answered</span><b style={{ color: "var(--ok)" }}>{answeredCount}</b></div>
+                <div className="between"><span>Unanswered</span><b style={{ color: "var(--bad)" }}>{quiz.qs.length - answeredCount}</b></div>
+                <div className="between"><span>Marked for Review</span><b style={{ color: "var(--warn)" }}>{markedCount}</b></div>
+              </div>
+              <div className="row">
+                <button
+                  style={{ flex: 1 }}
+                  onClick={() => setQuiz({ ...quiz, confirmSubmit: false })}
+                >
+                  Resume Test
+                </button>
+                <button className="btn-ok" style={{ flex: 1 }} onClick={finishExam}>
+                  Confirm Submit
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </main>
     );
   }
 
-  // ---- RESULT ----
+  // ---- RESULT & ANALYTICS ----
   const score = quiz.log.filter((l) => l.correct).length;
   const total = quiz.qs.length || 1;
   const pct = Math.round((100 * score) / total);
   const verdict =
     pct >= 75 ? "Distinction!" : pct >= 40 ? "Passed — Keep Practicing" : "Needs Revision";
 
+  // Unit-wise breakdown for this attempt
+  const unitMap = new Map();
+  quiz.log.forEach((entry) => {
+    const u = unitMap.get(entry.unit) || { unit: entry.unit, correct: 0, total: 0 };
+    u.total += 1;
+    if (entry.correct) u.correct += 1;
+    unitMap.set(entry.unit, u);
+  });
+  const unitRows = Array.from(unitMap.values()).sort((a, b) => a.unit - b.unit);
+
+  const filteredQs = quiz.qs
+    .map((q, idx) => ({ q, idx, entry: quiz.log[idx] }))
+    .filter(({ q, entry }) => {
+      const ok = entry && entry.picked === q.a;
+      if (reviewFilter === "wrong") return !ok;
+      if (reviewFilter === "correct") return ok;
+      return true;
+    });
+
   return (
     <main>
       <div className="card center">
-        <span className={`pill ${pct >= 70 ? "" : pct >= 40 ? "warn" : "bad"}`}>
-          {cfg.mode === "exam" ? "Exam Complete" : "Practice Complete"}
+        <span className={`pill ${pct >= 70 ? "ok" : pct >= 40 ? "warn" : "bad"}`}>
+          {cfg.mode === "exam" ? "CBT Mock Test Result" : "Practice Result"}
         </span>
         <div className="big">
           {score}/{total}
@@ -650,36 +778,90 @@ export default function App() {
         <p style={{ margin: "4px 0" }}>
           <b>{pct}%</b> • {verdict}
         </p>
-        <small>Time taken: {formatTime(lastDuration)}</small>
+        <small>
+          {cfg.subject.code} — {cfg.subject.name} • Time: {formatTime(lastDuration)}
+        </small>
       </div>
+
+      {unitRows.length > 0 && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Unit-Wise Performance</h2>
+          {unitRows.map((u) => {
+            const upct = Math.round((100 * u.correct) / u.total);
+            return (
+              <div className="review-item" key={u.unit}>
+                <div className="between">
+                  <b>
+                    Unit {u.unit + 1}: {cfg.subject.units[u.unit]?.name}
+                  </b>
+                  <span className={`pill ${upct >= 70 ? "ok" : upct >= 40 ? "warn" : "bad"}`}>
+                    {u.correct}/{u.total} ({upct}%)
+                  </span>
+                </div>
+                <div className="bar" style={{ marginTop: 6, marginBottom: 0 }}>
+                  <i style={{ width: upct + "%" }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {err && <p className="msg">{err}</p>}
 
-      <button className="go" disabled={busy} onClick={generate}>
-        {busy ? "Preparing…" : "New Round (Fresh Questions)"}
-      </button>
+      <div className="row">
+        <button className="on" style={{ flex: 1 }} disabled={busy} onClick={() => generate()}>
+          {busy ? "Preparing…" : "Retake New Test"}
+        </button>
+        <button style={{ flex: 1 }} onClick={() => setView("setup")}>
+          Change Units / Mode
+        </button>
+        <button style={{ flex: 1 }} onClick={() => setView("home")}>
+          All Subjects
+        </button>
+      </div>
+
       <button className="go alt" onClick={() => setShowReview(!showReview)}>
-        {showReview ? "Hide Answer Review" : "Review All Answers"}
-      </button>
-      <button className="go alt" onClick={() => setView("setup")}>
-        Change Units or Mode
-      </button>
-      <button className="go alt" onClick={() => setView("home")}>
-        Home
+        {showReview ? "Hide Answer Sheet" : "Show Answer Sheet"}
       </button>
 
       {showReview && (
-        <div className="card" style={{ marginTop: 14 }}>
-          <h2 style={{ marginTop: 0 }}>Answer Review</h2>
-          {quiz.qs.map((q, idx) => {
-            const entry = quiz.log[idx];
+        <div className="card" style={{ marginTop: 12 }}>
+          <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <h2 style={{ margin: 0 }}>Answer Key & Explanations</h2>
+            <div className="row">
+              {[
+                ["all", "All"],
+                ["wrong", "Wrong / Skipped"],
+                ["correct", "Correct"],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  className={`chip ${reviewFilter === key ? "on" : ""}`}
+                  onClick={() => setReviewFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredQs.length === 0 && (
+            <p className="sub" style={{ marginBottom: 0 }}>
+              No questions match this filter.
+            </p>
+          )}
+
+          {filteredQs.map(({ q, idx, entry }) => {
             const picked = entry ? entry.picked : -1;
             const ok = picked === q.a;
             return (
               <div className="review-item" key={q.id || idx}>
                 <div className="between">
-                  <small>Question {idx + 1}</small>
-                  <span className={`pill ${ok ? "" : "bad"}`}>
+                  <small>
+                    Question {idx + 1} • Unit {q.unit + 1}
+                  </small>
+                  <span className={`pill ${ok ? "ok" : "bad"}`}>
                     {ok ? "Correct" : picked === -1 ? "Skipped" : "Incorrect"}
                   </span>
                 </div>
@@ -698,88 +880,6 @@ export default function App() {
           })}
         </div>
       )}
-    </main>
-  );
-}
-
-function Auth({ onDone }) {
-  const [mode, setMode] = useState("login");
-  const [f, setF] = useState({ name: "", email: "", password: "" });
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e) => {
-    e.preventDefault();
-    setErr("");
-    setBusy(true);
-    try {
-      const d = await api("/auth/" + mode, f);
-      localStorage.setItem("token", d.token);
-      localStorage.setItem("userName", d.name || "Student");
-      onDone(d.name);
-    } catch (x) {
-      setErr(x.message);
-    }
-    setBusy(false);
-  };
-
-  const guestLogin = async () => {
-    setErr("");
-    setBusy(true);
-    try {
-      const d = await api("/auth/guest", {});
-      localStorage.setItem("token", d.token);
-      localStorage.setItem("userName", d.name || "Student");
-      onDone(d.name);
-    } catch (x) {
-      setErr(x.message);
-    }
-    setBusy(false);
-  };
-
-  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
-
-  return (
-    <main>
-      <div className="brand" style={{ marginTop: 12 }}>
-        <div className="logo">Q</div>
-        <div>
-          <h1 style={{ margin: 0 }}>Syllabus Quiz</h1>
-          <small>MSBTE Academic Study PWA</small>
-        </div>
-      </div>
-
-      <p className="sub">
-        {mode === "login" ? "Log in or jump straight into Quick Study" : "Create your study account"}
-      </p>
-
-      <button className="go" disabled={busy} onClick={guestLogin}>
-        {busy ? "Starting…" : "Quick Study (No Sign-Up Needed)"}
-      </button>
-
-      <form onSubmit={submit} className="card" style={{ marginTop: 14 }}>
-        {mode === "register" && (
-          <input placeholder="Your Name" value={f.name} onChange={set("name")} />
-        )}
-        <input placeholder="Email" type="email" value={f.email} onChange={set("email")} />
-        <input
-          placeholder="Password (6+ chars)"
-          type="password"
-          value={f.password}
-          onChange={set("password")}
-        />
-        {err && <p className="msg">{err}</p>}
-        <button className="go alt" disabled={busy}>
-          {mode === "login" ? "Log in with Email" : "Create Account"}
-        </button>
-      </form>
-
-      <button
-        className="link"
-        onClick={() => setMode(mode === "login" ? "register" : "login")}
-      >
-        {mode === "login" ? "New here? Create an account" : "Have an account? Log in"}
-      </button>
     </main>
   );
 }

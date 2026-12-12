@@ -40,14 +40,17 @@ const wrap = (fn) => (req, res) =>
     res.status(500).json({ error: "Server error" });
   });
 
-function auth(req, res, next) {
-  try {
-    const token = (req.headers.authorization || "").replace("Bearer ", "");
-    req.uid = jwt.verify(token, JWT_SECRET).id;
-    next();
-  } catch {
-    res.status(401).json({ error: "Please log in" });
+function auth(req, _res, next) {
+  const token = (req.headers.authorization || "").replace("Bearer ", "");
+  if (token) {
+    try {
+      req.uid = jwt.verify(token, JWT_SECRET).id;
+      return next();
+    } catch {}
   }
+  const guestId = req.get("X-Guest-Id") || "";
+  req.uid = /^[0-9a-zA-Z_-]{6,64}$/.test(guestId) ? `guest_${guestId}` : "student";
+  next();
 }
 
 // ---- auth ----
@@ -171,7 +174,7 @@ app.post("/api/quiz/generate", auth, genLimit, wrap(async (req, res) => {
   if (!subj || !units.length) {
     return res.status(400).json({ error: "Pick a subject and at least one unit" });
   }
-  const n = Math.min(Math.max(+count || 10, 5), 25);
+  const n = Math.min(Math.max(+count || 10, 5), 70);
   const chosen = units.filter((i) => subj.units[i]);
   if (!chosen.length) {
     return res.status(400).json({ error: "Select at least one valid unit" });

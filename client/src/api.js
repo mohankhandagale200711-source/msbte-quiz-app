@@ -1,11 +1,27 @@
-const tok = () => localStorage.getItem("token");
+function getGuestId() {
+  let id = localStorage.getItem("study_id");
+  if (!id) {
+    id = (crypto.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+    localStorage.setItem("study_id", id);
+  }
+  return id;
+}
+
 export async function api(path, body) {
-  const r = await fetch("/api" + path, {
-    method: body ? "POST" : "GET",
-    headers: { "Content-Type": "application/json", ...(tok() ? { Authorization: "Bearer " + tok() } : {}) },
-    body: body ? JSON.stringify(body) : undefined });
+  let r;
+  try {
+    r = await fetch("/api" + path, {
+      method: body ? "POST" : "GET",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Guest-Id": getGuestId(),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error("Cannot reach quiz server. Make sure the server is running.");
+  }
   const d = await r.json().catch(() => ({}));
-  if (r.status === 401 && tok()) { localStorage.removeItem("token"); location.reload(); }
   if (!r.ok) throw new Error(d.error || "Request failed");
   return d;
 }
