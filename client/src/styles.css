@@ -547,3 +547,24 @@ button:disabled {
   border-radius: 16px;
   padding: 20px;
 }
+
+.search-box {
+  width: 100%;
+  font: inherit;
+  padding: 10px 14px;
+  margin: 10px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+}
+
+.notes-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.notes-list li {
+  margin: 6px 0;
+  line-height: 1.5;
+}

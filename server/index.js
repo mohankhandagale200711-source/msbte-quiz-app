@@ -10,6 +10,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import Anthropic from "@anthropic-ai/sdk";
 import { QUESTION_BANK } from "./data/questionBank.js";
+import { UNIT_NOTES } from "./data/unitNotes.js";
 import {
   syncSubjects,
   getSubjects,
@@ -85,9 +86,17 @@ app.post("/api/auth/guest", wrap(async (_req, res) => {
   res.json({ token: sign(u), name: u.name });
 }));
 
-// ---- subjects ----
+// ---- subjects & notes ----
 app.get("/api/subjects", auth, wrap(async (_req, res) => {
-  res.json(getSubjects());
+  const subjects = getSubjects().map((s) => ({
+    ...s,
+    notes: UNIT_NOTES[s.code] || [],
+  }));
+  res.json(subjects);
+}));
+
+app.get("/api/notes/:code", auth, wrap(async (req, res) => {
+  res.json(UNIT_NOTES[req.params.code] || []);
 }));
 
 // ---- quiz generation ----

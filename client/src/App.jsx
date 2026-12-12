@@ -87,6 +87,7 @@ export default function App() {
     confirmSubmit: false,
   });
   const [lastDuration, setLastDuration] = useState(0);
+  const [notesCtx, setNotesCtx] = useState({ subject: null, unitIdx: 0, query: "" });
   const [reviewFilter, setReviewFilter] = useState("all"); // "all" | "wrong" | "correct"
   const [showReview, setShowReview] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -375,6 +376,15 @@ export default function App() {
                 <button style={{ flex: 1 }} onClick={() => pick(s)}>
                   Custom / Practice
                 </button>
+                <button
+                  style={{ flex: 1 }}
+                  onClick={() => {
+                    setNotesCtx({ subject: s, unitIdx: 0, query: "" });
+                    setView("notes");
+                  }}
+                >
+                  Unit Notes
+                </button>
               </div>
             </div>
           );
@@ -404,6 +414,131 @@ export default function App() {
               })}
             </div>
           </>
+        )}
+      </main>
+    );
+  }
+
+  // ---- UNIT NOTES ----
+  if (view === "notes" && notesCtx.subject) {
+    const subj = notesCtx.subject;
+    const notesList = subj.notes || [];
+    const activeNote = notesList[notesCtx.unitIdx];
+    const qLower = notesCtx.query.trim().toLowerCase();
+    const filteredSections = (activeNote?.sections || [])
+      .map((sec) => {
+        if (!qLower) return sec;
+        const headingMatch = sec.heading.toLowerCase().includes(qLower);
+        const pts = headingMatch
+          ? sec.points
+          : sec.points.filter((p) => p.toLowerCase().includes(qLower));
+        return pts.length ? { ...sec, points: pts } : null;
+      })
+      .filter(Boolean);
+
+    return (
+      <main>
+        <button className="link" onClick={() => setView("home")}>
+          ← Back to Subjects
+        </button>
+        <h1>{subj.name} — Notes</h1>
+        <p className="sub" style={{ marginTop: 0 }}>
+          Course {subj.code} • Official K-Scheme Unit Notes
+        </p>
+
+        <div className="row" style={{ marginTop: 10 }}>
+          {subj.units.map((u, idx) => (
+            <button
+              key={idx}
+              className={`chip ${notesCtx.unitIdx === idx ? "on" : ""}`}
+              onClick={() => setNotesCtx({ ...notesCtx, unitIdx: idx })}
+            >
+              Unit {idx + 1}
+            </button>
+          ))}
+        </div>
+
+        <input
+          className="search-box"
+          type="search"
+          placeholder="Search keyword in this unit (e.g., Transformers, Kaizen, DPDP)…"
+          value={notesCtx.query}
+          onChange={(e) => setNotesCtx({ ...notesCtx, query: e.target.value })}
+        />
+
+        {activeNote ? (
+          <>
+            <div className="card">
+              <div className="between" style={{ flexWrap: "wrap", gap: 6 }}>
+                <b>{activeNote.title}</b>
+                <span className="pill">{activeNote.marks} Marks</span>
+              </div>
+              <small style={{ marginTop: 4 }}>
+                MSBTE Weightage: {activeNote.levelSplit} • {activeNote.hours} Learning Hours
+              </small>
+            </div>
+
+            {filteredSections.length === 0 ? (
+              <div className="card">
+                <p className="sub" style={{ margin: 0 }}>No topics match "{notesCtx.query}".</p>
+              </div>
+            ) : (
+              filteredSections.map((sec, idx) => (
+                <div className="card" key={idx}>
+                  <b>{sec.heading}</b>
+                  <ul className="notes-list">
+                    {sec.points.map((pt, pi) => (
+                      <li key={pi}>{pt}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))
+            )}
+
+            <div className="row" style={{ marginTop: 14 }}>
+              <button
+                className="on"
+                style={{ flex: 1 }}
+                disabled={busy}
+                onClick={() => {
+                  const nextCfg = {
+                    subject: subj,
+                    units: [notesCtx.unitIdx],
+                    count: 10,
+                    level: "Mixed",
+                    mode: "practice",
+                  };
+                  setCfg(nextCfg);
+                  generate(nextCfg);
+                }}
+              >
+                Practice Unit {notesCtx.unitIdx + 1} (10 Qs)
+              </button>
+              <button
+                style={{ flex: 1 }}
+                disabled={busy}
+                onClick={() => {
+                  const nextCfg = {
+                    subject: subj,
+                    units: [notesCtx.unitIdx],
+                    count: 10,
+                    level: "Mixed",
+                    mode: "exam",
+                  };
+                  setCfg(nextCfg);
+                  generate(nextCfg);
+                }}
+              >
+                CBT Test Unit {notesCtx.unitIdx + 1}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="card">
+            <p className="sub" style={{ margin: 0 }}>
+              Notes are not available for this unit yet.
+            </p>
+          </div>
         )}
       </main>
     );
